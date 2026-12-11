@@ -96,35 +96,44 @@ class TcpServer(Node):
         self.connections = connections
         self.syscommands = SysCommands(self)
         self.executor = None
+        self.stop_event = threading.Event()
+        self.listener_thread = None
+        self.client_threads = []
 
     def start(self, publishers=None, subscribers=None):
         if publishers is not None:
             self.publishers_table = publishers
         if subscribers is not None:
             self.subscribers_table = subscribers
-        server_thread = threading.Thread(target=self.listen_loop)
-        # Exit the server thread when the main thread terminates
-        server_thread.daemon = True
-        server_thread.start()
+        listener = socket.create_server((self.tcp_ip, self.tcp_port), backlog=self.connections)
+        listener.settimeout(0.1)
+        self.listener_thread = threading.Thread(target=self.listen_loop, args=(listener,), daemon=True)
+        self.listener_thread.start()
 
-    def listen_loop(self):
-        """
-            Creates and binds sockets using TCP variables then listens for incoming connections.
-            For each new connection a client thread will be created to handle communication.
-        """
-        self.loginfo("Starting server on {}:{}".format(self.tcp_ip, self.tcp_port))
-        tcp_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        tcp_server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        tcp_server.bind((self.tcp_ip, self.tcp_port))
-        tcp_server.listen(self.connections)
-
-        while True:
-            try:
-                (conn, (ip, port)) = tcp_server.accept()
+    def listen_loop(self, listener):
+        with listener:
+            self.loginfo("Starting server on {}:{}".format(self.tcp_ip, self.tcp_port))
+            while not self.stop_event.is_set():
+                try:
+                    conn, (ip, port) = listener.accept()
+                except socket.timeout:
+                    continue
                 conn.settimeout(self.receive_timeout)
-                ClientThread(conn, self, ip, port).start_client()
-            except socket.timeout:
-                self.logerr("ros_tcp_endpoint.TcpServer: socket timeout")
+                self.client_threads = [client for client in self.client_threads if client.is_alive()]
+                client = ClientThread(conn, self, ip, port)
+                if client.start_client():
+                    self.client_threads.append(client)
+
+    def stop(self):
+        """Stop accepting clients and drain all network work while ROS is still valid."""
+        self.stop_event.set()
+        if self.listener_thread is not None:
+            self.listener_thread.join()
+        for client in self.client_threads:
+            client.stop()
+        for client in self.client_threads:
+            client.join()
+        self.client_threads.clear()
 
     def send_unity_error(self, error):
         self.unity_tcp_sender.send_unity_error(error)
@@ -153,7 +162,7 @@ class TcpServer(Node):
     def logerr(self, text):
         self.get_logger().error(text)
 
-    def setup_executor(self):
+    def setup_executor(self, stop_event=None):
         """
             Since rclpy.spin() is a blocking call the server needed a way
             to spin all of the relevant nodes at the same time.
@@ -182,7 +191,11 @@ class TcpServer(Node):
             executor.add_node(ros_node)
 
         self.executor = executor
-        executor.spin()
+        if stop_event is None:
+            executor.spin()
+        else:
+            while rclpy.ok() and not stop_event.is_set():
+                executor.spin_once(timeout_sec=0.1)
 
     def unregister_node(self, old_node):
         if old_node is not None:

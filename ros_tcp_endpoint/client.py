@@ -45,6 +45,7 @@ class ClientThread(threading.Thread):
         self.incoming_ip = incoming_ip
         self.incoming_port = incoming_port
         self.halt_event = threading.Event()
+        self.service_threads = []
         super().__init__(daemon=True)
 
     def start_client(self):
@@ -179,7 +180,9 @@ class ClientThread(threading.Thread):
                 target=self.service_call_thread, args=(srv_id, destination, data, ros_communicator)
             )
             service_thread.daemon = True
+            self.service_threads = [thread for thread in self.service_threads if thread.is_alive()]
             service_thread.start()
+            self.service_threads.append(service_thread)
 
     def service_call_thread(self, srv_id, destination, data, ros_communicator):
         response = ros_communicator.send(data, self.halt_event)
@@ -196,6 +199,14 @@ class ClientThread(threading.Thread):
         self.tcp_server.unity_tcp_sender.send_ros_service_response(
             self.conn, srv_id, destination, response
         )
+
+    def stop(self):
+        self.halt_event.set()
+        self.tcp_server.unity_tcp_sender.stop_sending(self.conn)
+        try:
+            self.conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # The peer may already have closed this connection.
 
     def run(self):
         """
@@ -259,12 +270,9 @@ class ClientThread(threading.Thread):
             if not self.halt_event.is_set():
                 self.tcp_server.loginfo(f"Unity socket from {peer} closed: {error}")
         finally:
-            self.halt_event.set()
-            sender.stop_sending(self.conn)
-            try:
-                self.conn.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+            self.stop()
+            for service_thread in self.service_threads:
+                service_thread.join()
             if writer.ident is not None:
                 writer.join()
             self.conn.close()

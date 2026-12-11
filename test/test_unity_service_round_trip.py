@@ -74,6 +74,28 @@ class TestUnityServiceRoundTrip(TestCase):
         self.assertEqual(unity.read_message(peer)[0], "__handshake")
         return unity, client
 
+    def test_endpoint_stop_joins_reader_writer_and_inflight_service(self):
+        """Stop a live peer whose ROS service request is still pending."""
+        unity, client = self.connect()
+        started = Event()
+        finished = Event()
+
+        def wait_for_disconnect(data, halt_event):
+            started.set()
+            halt_event.wait(timeout=2)
+            finished.set()
+
+        self.server.ros_services_table = {self.service.topic: mock.Mock(send=wait_for_disconnect)}
+        header = ClientThread.serialize_command("__request", SimpleNamespace(srv_id=1))
+        payload = ClientThread.serialize_message(self.service.topic, b"request")
+        unity.conn.sendall(header + payload)
+        self.assertTrue(started.wait(timeout=1))
+        client.stop()
+        client.join(timeout=1)
+        self.assertFalse(client.is_alive())
+        self.assertTrue(finished.is_set())
+        self.assertIsNone(self.sender.connection)
+
     def request(self, unity):
         """Start a ROS callback and read its request on the Unity socket."""
         call = self.calls.submit(
