@@ -31,8 +31,6 @@ def main(args=None):
             pass
         finally:
             tcp_server.stop()
-            if tcp_server.executor is not None:
-                tcp_server.executor.shutdown()
             tcp_server.destroy_nodes()
     finally:
         rclpy.try_shutdown()

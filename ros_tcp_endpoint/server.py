@@ -95,7 +95,9 @@ class TcpServer(Node):
         self.buffer_size = buffer_size
         self.connections = connections
         self.syscommands = SysCommands(self)
-        self.executor = None
+        # Node.executor is a weak reference. Own the executor until all
+        # network workers have stopped and its queued callbacks have drained.
+        self._tcp_executor = None
         self.stop_event = threading.Event()
         self.listener_thread = None
         self.client_threads = []
@@ -134,6 +136,9 @@ class TcpServer(Node):
         for client in self.client_threads:
             client.join()
         self.client_threads.clear()
+        if self._tcp_executor is not None:
+            self._tcp_executor.shutdown()
+            self._tcp_executor = None
 
     def send_unity_error(self, error):
         self.unity_tcp_sender.send_unity_error(error)
@@ -178,6 +183,7 @@ class TcpServer(Node):
             + 1
         )
         executor = MultiThreadedExecutor(num_threads)
+        self._tcp_executor = executor
 
         executor.add_node(self)
 
