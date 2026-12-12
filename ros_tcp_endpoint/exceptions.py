@@ -13,27 +13,15 @@
 #  limitations under the License.
 
 
-class RosSender:
-    """
-        Base class for ROS communication where data is sent to the ROS network.
-    """
-
-    def __init__(self, node_name):
-        self.node_name = node_name
-        pass
-
-    def send(self, *args):
-        raise NotImplementedError
+class RosTcpEndpointError(Exception):
+    """Base class for this package's custom exceptions"""
+    pass
 
 
-class RosReceiver:
-    """
-        Base class for ROS communication where data is being sent outside of the ROS network.
-    """
+class TopicOrServiceNameDoesNotExistError(RosTcpEndpointError):
+    """The topic or service name passed does not exist in the source destination dictionary."""
+    pass
 
-    def __init__(self, node_name):
-        self.node_name = node_name
-        pass
 
-    def send(self, *args):
-        raise NotImplementedError
+class UnityServiceCallError(RosTcpEndpointError):
+    """A request could not get a response from the Unity connection."""

@@ -1,21 +1,37 @@
 # ROS TCP Endpoint
 
-[![License](https://img.shields.io/badge/license-Apache--2.0-green.svg)](LICENSE.md)
-[![Version](https://img.shields.io/github/v/tag/Unity-Technologies/ROS-TCP-Endpoint)](https://github.com/Unity-Technologies/ROS-TCP-Endpoint/releases)
-![ROS](https://img.shields.io/badge/ros-melodic,noetic-brightgreen)
-![ROS](https://img.shields.io/badge/ros2-foxy,galactic-brightgreen)
-
----
-
-We're currently working on lots of things! Please take a short moment fill out our [survey](https://unitysoftware.co1.qualtrics.com/jfe/form/SV_0ojVkDVW0nNrHkW) to help us identify what products and packages to build next.
-
----
+[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 
 ## Introduction
 
-[ROS](https://www.ros.org/) package used to create an endpoint to accept ROS messages sent from a Unity scene. This ROS package works in tandem with the [ROS TCP Connector](https://github.com/Unity-Technologies/ROS-TCP-Connector) Unity package.
+[ROS](https://www.ros.org/) package used to create an endpoint to accept ROS messages sent from a Unity scene using the [ROS TCP Connector](https://github.com/Unity-Technologies/ROS-TCP-Connector) scripts.
 
 Instructions and examples on how to use this ROS package can be found on the [Unity Robotics Hub](https://github.com/Unity-Technologies/Unity-Robotics-Hub/blob/master/tutorials/ros_unity_integration/README.md) repository.
+
+## Unity connections
+
+Each endpoint accepts one Unity client at a time. Additional clients are rejected
+until the active socket closes or stops sending data. The ROS parameter
+`UNITY_RECEIVE_TIMEOUT_SECONDS` defaults to 5 seconds. Set it above the Unity
+connector's keepalive interval and allow time for network delays.
+
+### Outgoing buffering
+
+The endpoint queues up to 128 waiting messages and 16 MiB per connection by
+default. Set `UNITY_OUTGOING_MAX_MESSAGES` and `UNITY_OUTGOING_MAX_BYTES` to
+override these limits. The socket buffers and the one message currently being
+sent are separate from the waiting queue.
+
+`UNITY_REPLACEABLE_TOPICS` lists the topics whose newest waiting message replaces
+the previous one. It defaults to `/ros2_control/joint_states`. Only list topics
+where each message is a complete state snapshot. Other traffic is sent in order,
+with each service header and payload sent together.
+
+When the queue fills, the endpoint discards replaceable updates first. A new
+ROS-to-Unity service request that still cannot fit fails immediately. If an
+ordered command or reply cannot fit, the endpoint closes the connection and
+cancels pending Unity calls. Requests that expire before sending are discarded.
+The socket timeout also bounds write stalls.
 
 ## Community and Feedback
 

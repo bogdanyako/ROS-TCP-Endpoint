@@ -12,9 +12,11 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 
-import rospy
-from rospy.service import ServiceException
+import rclpy
 import re
+from threading import Event
+
+from rclpy.serialization import deserialize_message
 
 from .communication import RosSender
 
@@ -31,13 +33,14 @@ class RosService(RosSender):
             service_class:  The service class in catkin workspace
         """
         strippedService = re.sub("[^A-Za-z0-9_]+", "", service)
-        node_name = "{}_RosService".format(strippedService)
+        node_name = f"{strippedService}_RosService"
         RosSender.__init__(self, node_name)
 
-        self.srv_class = service_class._request_class()
-        self.srv = rospy.ServiceProxy(service, service_class)
+        self.service_topic = service
+        self.cli = self.create_client(service_class, service)
+        self.service_class = service_class
 
-    def send(self, data):
+    def send(self, data, halt_event):
         """
         Takes in serialized message data from source outside of the ROS network,
         deserializes it into it's class, calls the service with the message, and returns
@@ -45,24 +48,34 @@ class RosService(RosSender):
 
         Args:
             data: The already serialized message_class data coming from outside of ROS
+            halt_event: Signals that the requesting Unity connection closed
 
         Returns:
             service response
         """
-        message = self.srv_class.deserialize(data)
+        message = deserialize_message(data, self.service_class.Request)
 
-        attempt = 0
+        if not self.cli.service_is_ready():
+            self.get_logger().error(
+                "Ignoring service call to {} - service is not ready.".format(self.service_topic)
+            )
+            return None
 
-        while attempt < 3:
-            try:
-                service_response = self.srv(message)
-                return service_response
-            except ServiceException:
-                attempt += 1
-                print("Service Exception raised. Attempt: {}".format(attempt))
-            except Exception as e:
-                print("Exception Raised: {}".format(e))
+        if halt_event.is_set():
+            return None
+        future = self.cli.call_async(message)
+        completed = Event()
+        future.add_done_callback(lambda _: completed.set())
+        while not halt_event.is_set() and rclpy.ok():
+            if completed.wait(0.05):
+                try:
+                    return future.result()
+                except Exception as error:
+                    self.get_logger().info(f"Service call failed {error}")
+                    return None
 
+        self.cli.remove_pending_request(future)
+        future.cancel()
         return None
 
     def unregister(self):
@@ -71,5 +84,5 @@ class RosService(RosSender):
         Returns:
 
         """
-        if not self.srv is None:
-            self.srv.close()
+        self.destroy_client(self.cli)
+        self.destroy_node()

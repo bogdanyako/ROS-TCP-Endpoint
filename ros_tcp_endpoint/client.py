@@ -12,13 +12,15 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 
+import rclpy
 import struct
-import socket
-import rospy
-from io import BytesIO
 
 import threading
 import json
+import socket
+
+from rclpy.serialization import deserialize_message
+from rclpy.serialization import serialize_message
 
 from .exceptions import TopicOrServiceNameDoesNotExistError
 
@@ -42,7 +44,29 @@ class ClientThread(threading.Thread):
         self.tcp_server = tcp_server
         self.incoming_ip = incoming_ip
         self.incoming_port = incoming_port
-        threading.Thread.__init__(self)
+        self.halt_event = threading.Event()
+        self.service_threads = []
+        super().__init__(daemon=True)
+
+    def start_client(self):
+        sender = self.tcp_server.unity_tcp_sender
+        self.outgoing_queue = sender.claim_connection(self.conn)
+        if self.outgoing_queue is None:
+            self.conn.close()
+            self.tcp_server.logwarn(
+                f"Rejected Unity connection from {self.incoming_ip}:{self.incoming_port}. "
+                "Another Unity client is active."
+            )
+            return False
+
+        try:
+            self.start()
+        except RuntimeError:
+            sender.stop_sending(self.conn)
+            self.conn.close()
+            sender.release_connection(self.conn)
+            raise
+        return True
 
     @staticmethod
     def recvall(conn, size, flags=0):
@@ -100,9 +124,7 @@ class ClientThread(threading.Thread):
         data = ClientThread.recvall(conn, full_message_size)
 
         if full_message_size > 0 and not data:
-            self.tcp_server.logerr(
-                "No data for a message size of {}, breaking!".format(full_message_size)
-            )
+            self.logerr("No data for a message size of {}, breaking!".format(full_message_size))
             return
 
         destination = destination.rstrip("\x00")
@@ -124,18 +146,10 @@ class ClientThread(threading.Thread):
         length = len(dest_bytes)
         dest_info = struct.pack("<I%ss" % length, length, dest_bytes)
 
-        serial_response = BytesIO()
-        message.serialize(serial_response)
+        serial_response = serialize_message(message)
 
-        # Per documention, https://docs.python.org/3.8/library/io.html#io.IOBase.seek,
-        # seek to end of stream for length
-        # SEEK_SET or 0 - start of the stream (the default); offset should be zero or positive
-        # SEEK_CUR or 1 - current stream position; offset may be negative
-        # SEEK_END or 2 - end of the stream; offset is usually negative
-        response_len = serial_response.seek(0, 2)
-
-        msg_length = struct.pack("<I", response_len)
-        serialized_message = dest_info + msg_length + serial_response.getvalue()
+        msg_length = struct.pack("<I", len(serial_response))
+        serialized_message = dest_info + msg_length + serial_response
 
         return serialized_message
 
@@ -166,19 +180,33 @@ class ClientThread(threading.Thread):
                 target=self.service_call_thread, args=(srv_id, destination, data, ros_communicator)
             )
             service_thread.daemon = True
+            self.service_threads = [thread for thread in self.service_threads if thread.is_alive()]
             service_thread.start()
+            self.service_threads.append(service_thread)
 
     def service_call_thread(self, srv_id, destination, data, ros_communicator):
-        response = ros_communicator.send(data)
+        response = ros_communicator.send(data, self.halt_event)
+        if self.halt_event.is_set():
+            return
 
         if not response:
             error_msg = "No response data from service '{}'!".format(destination)
-            self.tcp_server.send_unity_error(error_msg)
+            self.tcp_server.unity_tcp_sender.send_unity_error(error_msg, conn=self.conn)
             self.tcp_server.logerr(error_msg)
             # TODO: send a response to Unity anyway?
             return
 
-        self.tcp_server.unity_tcp_sender.send_ros_service_response(srv_id, destination, response)
+        self.tcp_server.unity_tcp_sender.send_ros_service_response(
+            self.conn, srv_id, destination, response
+        )
+
+    def stop(self):
+        self.halt_event.set()
+        self.tcp_server.unity_tcp_sender.stop_sending(self.conn)
+        try:
+            self.conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # The peer may already have closed this connection.
 
     def run(self):
         """
@@ -195,25 +223,31 @@ class ClientThread(threading.Thread):
             msg: the ROS msg type as bytes
 
         """
-        self.tcp_server.loginfo("Connection from {}".format(self.incoming_ip))
-        halt_event = threading.Event()
-        self.tcp_server.unity_tcp_sender.start_sender(self.conn, halt_event)
+        peer = f"{self.incoming_ip}:{self.incoming_port}"
+        self.tcp_server.loginfo(f"Connection from {peer}")
+        sender = self.tcp_server.unity_tcp_sender
+        writer = threading.Thread(
+            target=sender.sender_loop,
+            args=(self.conn, self.halt_event, self.outgoing_queue),
+            daemon=True,
+        )
         try:
-            while not halt_event.is_set():
+            writer.start()
+            while not self.halt_event.is_set():
                 destination, data = self.read_message(self.conn)
+                if self.halt_event.is_set():
+                    break
 
-                # Process this message that was sent from Unity
-                if self.tcp_server.pending_srv_id is not None:
-                    # if we've been told that the next message will be a service request/response, process it as such
-                    if self.tcp_server.pending_srv_is_request:
-                        self.send_ros_service_request(
-                            self.tcp_server.pending_srv_id, destination, data
-                        )
+                if destination in ("__request", "__response"):
+                    # The next frame on this socket contains the service payload.
+                    srv_id = json.loads(data.decode("utf-8").rstrip("\x00"))["srv_id"]
+                    payload_topic, payload = self.read_message(self.conn)
+                    if self.halt_event.is_set():
+                        break
+                    if destination == "__request":
+                        self.send_ros_service_request(srv_id, payload_topic, payload)
                     else:
-                        self.tcp_server.send_unity_service_response(
-                            self.tcp_server.pending_srv_id, data
-                        )
-                    self.tcp_server.pending_srv_id = None
+                        sender.send_unity_service_response(self.conn, srv_id, payload)
                 elif destination == "":
                     # ignore this keepalive message, listen for more
                     pass
@@ -229,9 +263,18 @@ class ClientThread(threading.Thread):
                     )
                     self.tcp_server.send_unity_error(error_msg)
                     self.tcp_server.logerr(error_msg)
-        except IOError as e:
-            self.tcp_server.logerr("Exception: {}".format(e))
+        except TimeoutError:
+            if not self.halt_event.is_set():
+                self.tcp_server.logwarn(f"Unity connection from {peer} timed out receiving data.")
+        except OSError as error:
+            if not self.halt_event.is_set():
+                self.tcp_server.loginfo(f"Unity socket from {peer} closed: {error}")
         finally:
-            halt_event.set()
+            self.stop()
+            for service_thread in self.service_threads:
+                service_thread.join()
+            if writer.ident is not None:
+                writer.join()
             self.conn.close()
-            self.tcp_server.loginfo("Disconnected from {}".format(self.incoming_ip))
+            sender.release_connection(self.conn)
+            self.tcp_server.loginfo(f"Disconnected from {peer}")
