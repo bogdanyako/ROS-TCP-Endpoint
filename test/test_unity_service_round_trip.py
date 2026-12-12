@@ -149,7 +149,7 @@ class TestUnityServiceRoundTrip(TestCase):
         self.send_reply(unity, expired_id)
         self.send_reply(unity, srv_id)
         self.assertIs(call.result(timeout=1.0), self.response)
-        self.deserialize.assert_called_once()
+        self.deserialize.assert_called_once_with(b"image", self.service.service_class.Response)
 
     def test_disconnect_during_reply_cancels_request_and_allows_reconnect(self):
         """Losing the socket between the two reply frames releases the ROS callback."""

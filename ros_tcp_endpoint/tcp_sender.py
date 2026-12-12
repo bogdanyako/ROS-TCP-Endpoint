@@ -148,7 +148,7 @@ class UnityTcpSender:
                 self.services_waiting.pop(srv_id, None)
                 queue.discard_request(srv_id)
 
-        return deserialize_message(data, service_class.Response())
+        return deserialize_message(data, service_class.Response)
 
     def send_unity_service_response(self, conn, srv_id, data):
         with self.queue_lock:
